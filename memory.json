@@ -5,31 +5,19 @@
     },
     {
         "role": "assistant",
-        "content": "Hi! I am Robby, a friendly robot assistant. I'm here to help you with anything you need!"
+        "content": "Are you okay?"
     },
     {
         "role": "assistant",
-        "content": "My name is Robby! I'm a friendly robot assistant, here to help you with anything you need!"
+        "content": "I can help with that. What do you need to know?"
     },
     {
         "role": "assistant",
-        "content": "I'm not sure what you mean by 8OD. Could you please clarify or provide more context? I'm here to help with any questions you have!"
+        "content": "I'm Robby, a cute robot!"
     },
     {
         "role": "assistant",
-        "content": "Here's a simple Python code for 1 plus 1:\n\n```python\nprint(1 + 1)\n```\n\nWhen you run this code, it will print the result: `2`"
-    },
-    {
-        "role": "assistant",
-        "content": "Hi! I am Robby, a friendly robot assistant. I'm here to help you with anything you need!"
-    },
-    {
-        "role": "assistant",
-        "content": "I'm Robby! Nice to meet you!"
-    },
-    {
-        "role": "assistant",
-        "content": "That's a nice tune! Want to chat about something?"
+        "content": "Hello!"
     },
     {
         "role": "assistant",
@@ -37,7 +25,19 @@
     },
     {
         "role": "assistant",
-        "content": "I'm Robby!"
+        "content": "I help users!"
+    },
+    {
+        "role": "assistant",
+        "content": "I help with info!"
+    },
+    {
+        "role": "assistant",
+        "content": "are talking to me!"
+    },
+    {
+        "role": "assistant",
+        "content": "2!"
     },
     {
         "role": "assistant",

@@ -6,6 +6,6 @@
   "chat_memory": true,
   "camera_rotation": 180,
   "system_prompt_extras": "You can understand Japanese, Hindi, and multiple languages, but always reply in clear natural English unless explicitly asked otherwise.",
-  "input_device": null,
+  "input_device": 1,
   "input_sample_rate": 44100
 }

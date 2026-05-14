@@ -52,8 +52,8 @@ KNOWN_FACES_DB    = "known_faces.pkl"
 UNKNOWN_SAVE_DIR  = "unknown_faces"
 CAPTURE_WIDTH     = 640
 CAPTURE_HEIGHT    = 480
-RECOGNITION_FREQ  = 5         # run recognition every N frames
-CONFIDENCE_THRESH = 0.50      # min confidence to accept a face match
+RECOGNITION_FREQ  = 10         # run recognition every N frames
+CONFIDENCE_THRESH = 0.40      # min confidence to accept a face match
 STREAM_PORT       = 5001
 
 os.makedirs(UNKNOWN_SAVE_DIR, exist_ok=True)
@@ -74,7 +74,7 @@ IN4 = 18
 
 # ── Follow tuning ─────────────────────────────────────────────────────────────
 DEAD_ZONE       = 0.15   # ±15 % of frame width = "centred" (no turn needed)
-FOLLOW_CONF_MIN = 0.55   # ignore faces below this confidence for following
+FOLLOW_CONF_MIN = 0.45   # ignore faces below this confidence for following
 FOLLOW_NAME     = None   # None = follow any known person; "Alice" = only Alice
 FACE_SIZE_STOP  = 0.40   # stop when face fills >40 % of frame height (close enough)
 MOTOR_TIMEOUT   = 1.5    # seconds of no face before issuing STOP
@@ -309,7 +309,7 @@ class FaceDatabase:
         distances  = face_recognition.face_distance(self.encodings, encoding)
         best_idx   = int(np.argmin(distances))
         confidence = 1.0 - float(distances[best_idx])
-        if confidence >= (1.0 - CONFIDENCE_THRESH):
+        if confidence >= CONFIDENCE_THRESH:
             return self.names[best_idx], confidence
         return "Unknown", confidence
 
@@ -455,6 +455,12 @@ def main():
         while True:
             frame_rgb = capture_frame(cam)
             frame_count += 1
+            # Save latest frame to disk for agent.py to use
+            try:
+                cv2.imwrite("/tmp/latest_frame.jpg", cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR))
+            except Exception:
+                pass
+            time.sleep(0.1)  # limit to ~10 FPS
 
             # ── Sync with Flask dashboard every 10 s ──────────────────────────
             if time.time() - last_db_sync > 10:
@@ -486,7 +492,7 @@ def main():
                     if name == "Unknown":
                         loc_key = (top // 50, left // 50)
                         now     = time.time()
-                        if now - unknown_cooldown.get(loc_key, 0) > 30:
+                        if now - unknown_cooldown.get(loc_key, 0) > 120:
                             unknown_cooldown[loc_key] = now
                             ts   = datetime.now().strftime("%Y%m%d_%H%M%S")
                             path = os.path.join(UNKNOWN_SAVE_DIR,

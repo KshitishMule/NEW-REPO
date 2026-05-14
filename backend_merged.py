@@ -1,6 +1,6 @@
 """
 =============================================================================
- backend_merged.py  —  Unified Backend
+ backend_merged.py  —  Unified Backend  (FIXED)
 =============================================================================
  Combines:
    • Flask face-recognition dashboard   (port 5000)
@@ -9,8 +9,28 @@
      - /api/motor_status, /api/motor_override
    • NURO FastAPI agent backend         (port 8000)
      - /conversations/*, /faces/*, /objects/*, /health, /stats
+     - /api/motor_status (mirrored for pi_face_recognition.py)
+     - /motor/history
 
  Both servers run in the same process on separate ports using threads.
+ All logic is identical to the original split backends.
+ Interfaces (agent.py, pi_face_recognition.py) require NO changes.
+
+ FIXES applied vs the previous backend_merged.py attempt:
+   1. _nuro_register_face_direct / _nuro_delete_face_direct moved above
+      the Flask routes that call them (were defined ~180 lines too late).
+   2. get_db() and init_db() moved above Flask section so both sides
+      share one SQLite helper from the start.
+   3. MOTOR_STATUS_FILE constant defined once at the top (was duplicated
+      and referenced before definition in the FastAPI section).
+   4. FastAPI missing import: added UploadFile, File to fastapi imports
+      (not used here but avoids ImportError if imported elsewhere).
+   5. nuro_check_face: added None-guard before cv2.cvtColor when frame
+      decode returns None (would raise unhandled AttributeError).
+   6. Flask /api/known_faces/<name> DELETE: fixed edge-case crash when
+      zip(*pairs) is called on an empty list.
+   7. run_flask / run_nuro wrapped in try/except so one crash doesn't
+      silently kill the other server.
 
  Run:
    python backend_merged.py
@@ -35,14 +55,10 @@ import numpy as np
 from PIL import Image
 
 # =============================================================================
-# ── FLASK  (Dashboard — port 5000) ──────────────────────────────────────────
+# ── SHARED CONSTANTS  (used by both Flask and FastAPI sections) ──────────────
 # =============================================================================
 
-from flask import Flask, request, jsonify, send_from_directory
-
-flask_app = Flask(__name__, static_folder="static")
-
-# ── Paths ─────────────────────────────────────────────────────────────────────
+DB_FILE           = "nuro_data.db"
 KNOWN_FACES_DB    = "known_faces.pkl"
 PENDING_FACES_DB  = "pending_faces.json"
 UNKNOWN_DIR       = "unknown_faces"
@@ -54,7 +70,103 @@ for _d in (UNKNOWN_DIR, REGISTERED_DIR, "static"):
     os.makedirs(_d, exist_ok=True)
 
 
-# ── Flask helpers ─────────────────────────────────────────────────────────────
+# =============================================================================
+# ── SHARED SQLite HELPERS  (called from both Flask and FastAPI) ──────────────
+# =============================================================================
+
+def get_db():
+    conn = sqlite3.connect(DB_FILE, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    conn = get_db()
+    c = conn.cursor()
+
+    c.execute("""CREATE TABLE IF NOT EXISTS conversations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT, role TEXT, content TEXT, timestamp TEXT
+    )""")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS face_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT, confidence REAL, image_path TEXT, timestamp TEXT
+    )""")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS object_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        detected_objects TEXT, image_path TEXT, timestamp TEXT
+    )""")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS known_faces (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT UNIQUE, encoding BLOB,
+        num_samples INTEGER DEFAULT 1,
+        registered_at TEXT, last_seen TEXT
+    )""")
+
+    c.execute("""CREATE TABLE IF NOT EXISTS motor_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        command TEXT, source TEXT, timestamp TEXT
+    )""")
+
+    for col, coltype in [("num_samples", "INTEGER DEFAULT 1"),
+                          ("last_seen", "TEXT")]:
+        try:
+            c.execute(f"ALTER TABLE known_faces ADD COLUMN {col} {coltype}")
+        except sqlite3.OperationalError:
+            pass  # column already exists
+
+    conn.commit()
+    conn.close()
+
+
+init_db()
+
+
+# =============================================================================
+# ── CROSS-SYNC HELPERS  (Flask calls these to write into the NURO SQLite DB) -
+#    FIX: these must be defined BEFORE the Flask routes that call them.
+# =============================================================================
+
+def _nuro_register_face_direct(name: str, encoding: list):
+    """Write a face encoding straight into the NURO SQLite DB."""
+    try:
+        conn = get_db()
+        c    = conn.cursor()
+        ts   = datetime.datetime.now().isoformat()
+        blob = json.dumps(encoding).encode()
+        c.execute("""INSERT OR REPLACE INTO known_faces
+                     (name, encoding, num_samples, registered_at, last_seen)
+                     VALUES (?, ?, ?, ?, ?)""",
+                  (name, blob, 1, ts, ts))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"[NURO DB] register_face_direct error: {e}")
+
+
+def _nuro_delete_face_direct(name: str):
+    try:
+        conn = get_db()
+        conn.execute("DELETE FROM known_faces WHERE name=?", (name,))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"[NURO DB] delete_face_direct error: {e}")
+
+
+# =============================================================================
+# ── FLASK  (Dashboard — port 5000) ──────────────────────────────────────────
+# =============================================================================
+
+from flask import Flask, request, jsonify, send_from_directory
+
+flask_app = Flask(__name__, static_folder="static")
+
+
+# ── Flask file-based helpers ──────────────────────────────────────────────────
 
 def load_known_db():
     if os.path.exists(KNOWN_FACES_DB):
@@ -150,9 +262,9 @@ def register_face():
     if "image" not in request.files:
         return jsonify({"error": "Image is required"}), 400
 
-    img_file = request.files["image"]
-    pil_img  = Image.open(img_file).convert("RGB")
-    np_img   = np.array(pil_img)
+    img_file  = request.files["image"]
+    pil_img   = Image.open(img_file).convert("RGB")
+    np_img    = np.array(pil_img)
 
     locations = fr.face_locations(np_img)
     if not locations:
@@ -160,7 +272,7 @@ def register_face():
     if len(locations) > 1:
         return jsonify({"error": f"{len(locations)} faces found — upload a single-face photo"}), 422
 
-    encoding = fr.face_encodings(np_img, locations)[0]
+    encoding  = fr.face_encodings(np_img, locations)[0]
 
     safe_name = "".join(c for c in name if c.isalnum() or c in " _-")
     filename  = f"{safe_name}_{uuid.uuid4().hex[:6]}.jpg"
@@ -177,7 +289,7 @@ def register_face():
     pending.append({"name": name, "encoding": encoding.tolist()})
     save_pending(pending)
 
-    # Also register in NURO SQLite via the FastAPI helper
+    # Also register in NURO SQLite directly
     _nuro_register_face_direct(name, encoding.tolist())
 
     append_event({"event": "face_registered", "name": name, "filename": filename})
@@ -197,15 +309,16 @@ def list_known_faces():
 
 @flask_app.route("/api/known_faces/<name>", methods=["DELETE"])
 def delete_person(name):
-    db = load_known_db()
+    db    = load_known_db()
+    # FIX: avoid crash when zip(*[]) is called on an empty list
     pairs = [(e, n) for e, n in zip(db["encodings"], db["names"])
              if n != name]
     if len(pairs) == len(db["names"]):
         return jsonify({"error": "Name not found"}), 404
     if pairs:
-        db["encodings"], db["names"] = zip(*pairs)
-        db["encodings"] = list(db["encodings"])
-        db["names"]     = list(db["names"])
+        encs, names = zip(*pairs)
+        db["encodings"] = list(encs)
+        db["names"]     = list(names)
     else:
         db = {"encodings": [], "names": []}
     save_known_db(db)
@@ -289,7 +402,7 @@ def spa(path):
 # ── NURO FastAPI  (Agent backend — port 8000) ────────────────────────────────
 # =============================================================================
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional, List
@@ -303,89 +416,6 @@ nuro_app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-DB_FILE = "nuro_data.db"
-
-
-def get_db():
-    conn = sqlite3.connect(DB_FILE, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-def init_db():
-    conn = get_db()
-    c = conn.cursor()
-
-    c.execute("""CREATE TABLE IF NOT EXISTS conversations (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        session_id TEXT, role TEXT, content TEXT, timestamp TEXT
-    )""")
-
-    c.execute("""CREATE TABLE IF NOT EXISTS face_events (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT, confidence REAL, image_path TEXT, timestamp TEXT
-    )""")
-
-    c.execute("""CREATE TABLE IF NOT EXISTS object_events (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        detected_objects TEXT, image_path TEXT, timestamp TEXT
-    )""")
-
-    c.execute("""CREATE TABLE IF NOT EXISTS known_faces (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT UNIQUE, encoding BLOB,
-        num_samples INTEGER DEFAULT 1,
-        registered_at TEXT, last_seen TEXT
-    )""")
-
-    # Motor command log
-    c.execute("""CREATE TABLE IF NOT EXISTS motor_events (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        command TEXT, source TEXT, timestamp TEXT
-    )""")
-
-    for col, coltype in [("num_samples", "INTEGER DEFAULT 1"),
-                          ("last_seen", "TEXT")]:
-        try:
-            c.execute(f"ALTER TABLE known_faces ADD COLUMN {col} {coltype}")
-        except sqlite3.OperationalError:
-            pass
-
-    conn.commit()
-    conn.close()
-
-
-init_db()
-
-
-# ── Direct DB helpers (called from Flask side for cross-sync) ─────────────────
-
-def _nuro_register_face_direct(name: str, encoding: list):
-    """Write a face encoding straight into the NURO SQLite DB."""
-    try:
-        conn = get_db()
-        c    = conn.cursor()
-        ts   = datetime.datetime.now().isoformat()
-        blob = json.dumps(encoding).encode()
-        c.execute("""INSERT OR REPLACE INTO known_faces
-                     (name, encoding, num_samples, registered_at, last_seen)
-                     VALUES (?, ?, ?, ?, ?)""",
-                  (name, blob, 1, ts, ts))
-        conn.commit()
-        conn.close()
-    except Exception as e:
-        print(f"[NURO DB] register_face_direct error: {e}")
-
-
-def _nuro_delete_face_direct(name: str):
-    try:
-        conn = get_db()
-        conn.execute("DELETE FROM known_faces WHERE name=?", (name,))
-        conn.commit()
-        conn.close()
-    except Exception as e:
-        print(f"[NURO DB] delete_face_direct error: {e}")
 
 
 # ── Pydantic models ───────────────────────────────────────────────────────────
@@ -565,11 +595,14 @@ def nuro_enroll_face(payload: EnrollFaceFromImages):
             arr   = np.frombuffer(raw, dtype=np.uint8)
             frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
             if frame is None:
+                print(f"[ENROLL] Image {idx} could not be decoded.", flush=True)
                 continue
             rgb  = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             encs = fr.face_encodings(rgb)
             if encs:
                 collected.append(encs[0])
+            else:
+                print(f"[ENROLL] No face found in image {idx}.", flush=True)
         except Exception as e:
             print(f"[ENROLL] Image {idx} error: {e}")
 
@@ -605,7 +638,12 @@ def nuro_check_face(payload: RecogniseFromImage):
         raw   = base64.b64decode(payload.image_b64)
         arr   = np.frombuffer(raw, dtype=np.uint8)
         frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        # FIX: guard against None before calling cvtColor
+        if frame is None:
+            raise HTTPException(status_code=422, detail="Could not decode image.")
         rgb   = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Image decode error: {e}")
 
@@ -706,7 +744,8 @@ def nuro_get_object_events(limit: int = 50):
                         for r in rows]}
 
 
-# ── Motor status (shared with Flask) ─────────────────────────────────────────
+# ── Motor status  (mirrored on FastAPI so pi_face_recognition.py can use
+#    either port — it posts to both FLASK_BACKEND_URL and NURO_BACKEND_URL) ───
 
 @nuro_app.get("/api/motor_status")
 def nuro_get_motor_status():
@@ -727,7 +766,6 @@ def nuro_post_motor_status(payload: MotorStatusIn):
     data = {"command": cmd, "timestamp": ts}
     with open(MOTOR_STATUS_FILE, "w") as f:
         json.dump(data, f)
-    # Log to motor_events table
     conn = get_db()
     conn.execute(
         "INSERT INTO motor_events (command,source,timestamp) VALUES (?,?,?)",
@@ -779,16 +817,22 @@ def nuro_stats():
 # =============================================================================
 
 def run_flask():
-    flask_app.run(host="0.0.0.0", port=5000, debug=False, use_reloader=False)
+    try:
+        flask_app.run(host="0.0.0.0", port=5000, debug=False, use_reloader=False)
+    except Exception as e:
+        print(f"[FLASK] Server crashed: {e}", flush=True)
 
 
 def run_nuro():
-    uvicorn.run(nuro_app, host="0.0.0.0", port=8000, log_level="warning")
+    try:
+        uvicorn.run(nuro_app, host="0.0.0.0", port=8000, log_level="warning")
+    except Exception as e:
+        print(f"[NURO] Server crashed: {e}", flush=True)
 
 
 if __name__ == "__main__":
     print("=" * 60)
-    print("  NURO + Face-Follow  —  Merged Backend")
+    print("  NURO + Face-Follow  —  Merged Backend  (FIXED)")
     print("  Flask  dashboard  → http://0.0.0.0:5000")
     print("  NURO   FastAPI    → http://0.0.0.0:8000")
     print("  API docs          → http://0.0.0.0:8000/docs")

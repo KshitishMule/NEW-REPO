@@ -25,6 +25,73 @@ os.makedirs(CAPTURE_DIR, exist_ok=True)
 os.makedirs(ENROLL_DIR, exist_ok=True)
 
 # =========================================================================
+# ROBUST FACE DETECTION (Haar + CLAHE — replaces bare face_recognition calls)
+# HOG (dlib) fails on dark Pi camera images; Haar + CLAHE is reliable.
+# =========================================================================
+
+_cascade = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+)
+_clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+
+
+def _preprocess_bgr(bgr: np.ndarray) -> np.ndarray:
+    """CLAHE on LAB L-channel → normalises dark/uneven lighting."""
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    l, a, b = cv2.split(lab)
+    lab_eq = cv2.merge([_clahe.apply(l), a, b])
+    return cv2.cvtColor(lab_eq, cv2.COLOR_LAB2BGR)
+
+
+def _robust_face_locations(rgb_img: np.ndarray) -> list:
+    """
+    Detect faces using CLAHE preprocessing + Haar fallback.
+    Returns face_recognition-format list: [(top, right, bottom, left), ...]
+    """
+    import face_recognition
+
+    bgr    = cv2.cvtColor(rgb_img, cv2.COLOR_RGB2BGR)
+    bgr_eq = _preprocess_bgr(bgr)
+    rgb_eq = cv2.cvtColor(bgr_eq, cv2.COLOR_BGR2RGB)
+
+    # Try HOG on CLAHE-enhanced image first (more accurate for encoding)
+    locations = face_recognition.face_locations(rgb_eq, number_of_times_to_upsample=2)
+    if locations:
+        return locations
+
+    # Haar fallback — reliable on dark/low-contrast Pi cam frames
+    gray_eq = cv2.cvtColor(bgr_eq, cv2.COLOR_BGR2GRAY)
+    haar = _cascade.detectMultiScale(
+        gray_eq, scaleFactor=1.1, minNeighbors=4, minSize=(60, 60)
+    )
+    if len(haar) == 0:
+        return []
+
+    # Keep only the largest (closest) face
+    x, y, w, h = sorted(haar, key=lambda f: f[2] * f[3], reverse=True)[0]
+    return [(y, x + w, y + h, x)]  # (top, right, bottom, left)
+
+
+def _robust_face_encodings(rgb_img: np.ndarray):
+    """
+    Returns (encodings, locations).
+    Uses CLAHE-preprocessed image for both detection and encoding.
+    """
+    import face_recognition
+
+    bgr    = cv2.cvtColor(rgb_img, cv2.COLOR_RGB2BGR)
+    bgr_eq = _preprocess_bgr(bgr)
+    rgb_eq = cv2.cvtColor(bgr_eq, cv2.COLOR_BGR2RGB)
+
+    locations = _robust_face_locations(rgb_img)
+    if not locations:
+        return [], []
+
+    encodings = face_recognition.face_encodings(rgb_eq, known_face_locations=locations)
+    return encodings, locations
+
+
+# =========================================================================
 # PICAMERA CAPTURE
 # =========================================================================
 
@@ -73,15 +140,42 @@ def capture_with_opencv(output_path: str, camera_index: int = 0, rotation: int =
         print(f"[CAMERA] OpenCV capture failed: {e}", flush=True)
         return False
 
+def capture_from_stream(output_path: str, rotation: int = 0) -> bool:
+    """
+    Grab latest frame written by pi_face_recognition.py.
+    Tries /tmp/latest_frame.jpg first (file-based, fastest),
+    then falls back to the HTTP snapshot endpoint.
+    """
+    try:
+        import shutil
+        latest_frame = "/tmp/latest_frame.jpg"
+        if os.path.exists(latest_frame):
+            shutil.copy(latest_frame, output_path)
+            if rotation != 0:
+                from PIL import Image
+                img = Image.open(output_path)
+                img = img.rotate(rotation, expand=True)
+                img.save(output_path)
+            print("[CAMERA] Snapshot grabbed from /tmp/latest_frame.jpg.", flush=True)
+            return True
+        print("[CAMERA] latest_frame.jpg not found.", flush=True)
+    except Exception as e:
+        print(f"[CAMERA] File snapshot failed: {e}", flush=True)
+
+    return False
+
+
 def smart_capture(output_path: str, rotation: int = 0) -> bool:
-    """Try rpicam-still first, fallback to OpenCV."""
+    """Try stream snapshot first, then rpicam-still, then OpenCV."""
+    if capture_from_stream(output_path, rotation=rotation):
+        return True
     if capture_with_picamera(output_path, rotation=rotation):
         return True
     print("[CAMERA] Falling back to OpenCV capture...", flush=True)
     return capture_with_opencv(output_path, rotation=rotation)
 
 # =========================================================================
-# FACE ENROLLMENT (NEW)
+# FACE ENROLLMENT
 # =========================================================================
 
 class FaceEnroller:
@@ -94,18 +188,13 @@ class FaceEnroller:
     SAMPLE_DELAY   = 0.4  # seconds between captures
 
     def __init__(self, camera_rotation: int = 0, speak_fn=None):
-        """
-        speak_fn: optional callable(str) so the enroller can speak progress.
-        """
         self.rotation = camera_rotation
         self._speak  = speak_fn or (lambda txt: print(f"[ENROLL] {txt}", flush=True))
 
-    # ------------------------------------------------------------------
     def enroll(self, name: str) -> bool:
         """
         Capture NUM_SAMPLES photos of the person and register an averaged
         face encoding under `name` via the backend.
-
         Returns True on success, False on failure.
         """
         try:
@@ -130,8 +219,9 @@ class FaceEnroller:
                 print(f"[ENROLL] Camera failed on sample {i + 1}.", flush=True)
                 continue
 
-            img  = face_recognition.load_image_file(path)
-            encs = face_recognition.face_encodings(img)
+            img = face_recognition.load_image_file(path)
+            # Use robust detection instead of bare face_encodings()
+            encs, _ = _robust_face_encodings(img)
 
             if encs:
                 encodings_collected.append(encs[0])
@@ -146,7 +236,6 @@ class FaceEnroller:
             self._speak("I could not capture your face. Please try again.")
             return False
 
-        # Average the collected encodings for robustness
         avg_encoding = np.mean(encodings_collected, axis=0).tolist()
 
         try:
@@ -168,7 +257,6 @@ class FaceEnroller:
             self._speak("I could not connect to the database. Please try again.")
             return False
 
-    # ------------------------------------------------------------------
     def has_any_known_faces(self) -> bool:
         """Check whether the backend has at least one registered face."""
         try:
@@ -218,8 +306,9 @@ class FaceRecognizer:
         """Register a new face from an image file."""
         try:
             import face_recognition
-            img      = face_recognition.load_image_file(image_path)
-            encodings = face_recognition.face_encodings(img)
+            img = face_recognition.load_image_file(image_path)
+            # Use robust detection instead of bare face_encodings()
+            encodings, _ = _robust_face_encodings(img)
             if not encodings:
                 print("[FACE] No face found in registration image.", flush=True)
                 return False
@@ -252,13 +341,20 @@ class FaceRecognizer:
         """
         try:
             import face_recognition
-            img            = face_recognition.load_image_file(image_path)
-            face_locations = face_recognition.face_locations(img)
 
-            if not face_locations:
+            img = face_recognition.load_image_file(image_path)
+
+            # Use robust detection (Haar + CLAHE)
+            face_locs = _robust_face_locations(img)
+            if not face_locs:
                 return ("no_face_detected", 0.0)
 
-            face_encs = face_recognition.face_encodings(img, face_locations)
+            # Get encoding on CLAHE-preprocessed image for consistency
+            bgr    = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+            bgr_eq = _preprocess_bgr(bgr)
+            rgb_eq = cv2.cvtColor(bgr_eq, cv2.COLOR_BGR2RGB)
+
+            face_encs = face_recognition.face_encodings(rgb_eq, known_face_locations=face_locs)
             if not face_encs:
                 return ("no_face_detected", 0.0)
 
@@ -434,7 +530,7 @@ class VisionPipeline:
         return " ".join(parts) if parts else "I cannot analyze the scene right now."
 
     # ------------------------------------------------------------------
-    # ENROLLMENT FLOW (NEW)
+    # ENROLLMENT FLOW
     # ------------------------------------------------------------------
 
     def check_and_maybe_enroll(self, speak_fn, listen_fn, image_path: Optional[str] = None) -> Optional[str]:
@@ -442,11 +538,6 @@ class VisionPipeline:
         Called during startup. Captures an image and checks who is there.
         If no face is recognised or no faces are registered, guides the user
         through enrollment.
-
-        speak_fn  : callable(str) → speaks the string aloud
-        listen_fn : callable()    → records audio and returns transcription str
-
-        Returns the recognised/enrolled name, or None if enrollment was skipped.
         """
         # ---- 1. Capture startup frame ----
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -471,7 +562,6 @@ class VisionPipeline:
         if face_name == "no_face_detected":
             speak_fn("I don't see anyone. Please stand in front of me so I can see your face.")
             time.sleep(3)
-            # Try once more
             ok2 = smart_capture(image_path, rotation=self.rotation)
             if ok2:
                 face_name, confidence = self.face_recognizer.recognize(image_path)
@@ -487,33 +577,41 @@ class VisionPipeline:
                 "Would you like to add your face so I remember you? "
                 "Say yes to register, or no to continue as a guest."
             )
-            time.sleep(0.5)
+            time.sleep(1.0)
             answer = listen_fn()
-            print(f"[ENROLL-CHECK] User replied: '{answer}'", flush=True)
+            print(f"[ENROLL DEBUG] Raw answer: {answer}", flush=True)
+            answer = str(answer).lower().strip()
+            print(f"[ENROLL DEBUG] Cleaned answer: {answer}", flush=True)
 
-            if answer and any(w in answer.lower() for w in ("yes", "yeah", "sure", "okay", "ok", "yep", "add")):
-                speak_fn("What is your name?")
-                time.sleep(0.5)
+            YES_WORDS = [
+                "yes", "yeah", "yep", "sure",
+                "ok", "okay", "add", "register", "remember"
+            ]
+
+            if any(word in answer for word in YES_WORDS):
+                speak_fn("Okay! What is your name?")
+                time.sleep(1.0)
                 name_raw = listen_fn()
-                name     = name_raw.strip().title() if name_raw else ""
+                print(f"[NAME DEBUG] Raw name: {name_raw}", flush=True)
+                name = str(name_raw).strip().title()
 
-                if not name:
-                    speak_fn("I didn't catch your name. Let's try again next time.")
+                if not name or len(name) < 2:
+                    speak_fn("I didn't catch your name clearly.")
                     return None
 
-                # Inject speak_fn so enroller can talk
+                speak_fn(f"Nice to meet you {name}. Starting enrollment now.")
                 self.face_enroller._speak = speak_fn
                 success = self.face_enroller.enroll(name)
 
                 if success:
-                    # Reload recogniser with the new face
                     self.face_recognizer.reload()
-                    speak_fn(f"Great! Starting up now, {name}.")
+                    speak_fn(f"Perfect! I have saved your face successfully, {name}.")
                     return name
                 else:
                     speak_fn("Enrollment failed. Continuing as a guest.")
                     return None
             else:
+                print("[ENROLL DEBUG] Enrollment rejected or unclear reply.", flush=True)
                 speak_fn("No problem. Continuing as a guest.")
                 return None
 

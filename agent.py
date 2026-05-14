@@ -152,7 +152,7 @@ def choose_input_samplerate(device, preferred=None):
             continue
         seen.add(rate)
         try:
-            sd.check_input_settings(device=device, samplerate=rate, channels=1, dtype="int16")
+            sd.check_input_settings(device=device, samplerate=rate, channels=2, dtype="int16")
             return rate
         except Exception:
             continue
@@ -719,7 +719,7 @@ class BotGUI:
 
         stream_args = {
             "samplerate": input_rate,
-            "channels": 1,
+            "channels": 2,
             "dtype": 'int16',
             "blocksize": input_chunk_size,
             "device": INPUT_DEVICE_NAME
@@ -771,6 +771,9 @@ class BotGUI:
                 audio_data = np.frombuffer(data, dtype=np.int16)
                 if audio_data.ndim > 1:
                     audio_data = audio_data.flatten()
+                # Mix stereo to mono
+                if len(audio_data) % 2 == 0:
+                    audio_data = audio_data.reshape(-1, 2).mean(axis=1).astype(np.int16)
 
                 if use_resampling:
                     step = len(audio_data) / target_chunk_size
@@ -794,9 +797,9 @@ class BotGUI:
         time.sleep(0.5)
         samplerate = choose_input_samplerate(INPUT_DEVICE_NAME, CURRENT_CONFIG.get("input_sample_rate"))
 
-        silence_threshold = 0.02
-        silence_duration = 2
-        max_record_time = 6.0
+        silence_threshold = 0.08
+        silence_duration = 1.5
+        max_record_time = 10.0
         buffer = []
         silent_chunks = 0
         chunk_duration = 0.05
@@ -823,7 +826,7 @@ class BotGUI:
         try:
             sd.stop()
             time.sleep(0.2)
-            with sd.InputStream(samplerate=samplerate, channels=1, callback=callback,
+            with sd.InputStream(samplerate=samplerate, channels=2, callback=callback,
                                 device=INPUT_DEVICE_NAME, blocksize=chunk_size):
                 while not silence_started and recorded_chunks < max_chunks:
                     sd.sleep(int(chunk_duration * 1000))
@@ -846,7 +849,7 @@ class BotGUI:
         try:
             sd.stop()
             time.sleep(0.2)
-            with sd.InputStream(samplerate=samplerate, channels=1, callback=callback, device=INPUT_DEVICE_NAME):
+            with sd.InputStream(samplerate=samplerate, channels=2, callback=callback, device=INPUT_DEVICE_NAME):
                 while self.recording_active.is_set():
                     sd.sleep(50)
         except Exception as e:
@@ -858,7 +861,11 @@ class BotGUI:
     def save_audio_buffer(self, buffer, filename, samplerate=16000):
         if not buffer:
             return None
-        audio_data = np.concatenate(buffer, axis=0).flatten()
+        audio_data = np.concatenate(buffer, axis=0)
+        if audio_data.ndim == 1 and len(audio_data) % 2 == 0:
+            audio_data = audio_data.reshape(-1, 2).mean(axis=1)
+        elif audio_data.ndim == 2:
+            audio_data = audio_data.mean(axis=1)
         audio_data = np.nan_to_num(audio_data, nan=0.0, posinf=0.0, neginf=0.0)
         audio_data = (audio_data * 32767).astype(np.int16)
         with wave.open(filename, "wb") as wf:
@@ -872,9 +879,15 @@ class BotGUI:
     def transcribe_audio(self, filename):
         print("Transcribing...", flush=True)
         try:
+            resampled = filename + ".16k.wav"
+            subprocess.run(
+                ["ffmpeg", "-i", filename, "-ac", "1", "-ar", "16000", resampled, "-y"],
+                capture_output=True
+            )
+            whisper_input = resampled if os.path.exists(resampled) else filename
             result = subprocess.run(
-                ["./whisper.cpp/build/bin/whisper-cli", "-m", "./whisper.cpp/models/ggml-base.bin",
-                 "-l", "en", "-t", "4", "-f", filename],
+                ["./whisper.cpp/build/bin/whisper-cli", "-m", "./whisper.cpp/models/ggml-base.en.bin",
+                 "-l", "en", "-t", "4", "-f", whisper_input],
                 capture_output=True, text=True
             )
             transcription_lines = result.stdout.strip().split('\n')
@@ -887,6 +900,13 @@ class BotGUI:
             else:
                 transcription = ""
             print(f"Heard: '{transcription}'", flush=True)
+            # Filter whisper hallucinations
+            hallucinations = ["(wind", "[blank", "(music", "(noise", "(silence", 
+                            "(applause", "(laughing", "(coughing", "(whisper",
+                            "[ blank", "[ music", "subtitles", "transcribed by"]
+            if any(h in transcription.lower() for h in hallucinations):
+                print("[AUDIO] Hallucination filtered.", flush=True)
+                return ""
             return transcription.strip()
         except Exception as e:
             print(f"Transcription Error: {e}")
@@ -988,6 +1008,7 @@ class BotGUI:
                     sentence_buffer = ""
 
             if is_action_mode:
+                print(f"[DEBUG] Action buffer: {full_response_buffer[:200]}", flush=True)
                 action_data = self.extract_json_from_text(full_response_buffer)
                 if action_data:
                     tool_result = self.execute_action_and_get_result(action_data)
@@ -1089,7 +1110,7 @@ class BotGUI:
                 stderr=subprocess.DEVNULL
             )
             self.current_audio_process = subprocess.Popen(
-                ["aplay", "-D", "hw:2,0", tmp_wav],
+                ["aplay", "-D", "plughw:2,0", "--period-size=2048", "--buffer-size=8192", tmp_wav],
                 stderr=subprocess.DEVNULL
             )
             self.current_audio_process.wait()
